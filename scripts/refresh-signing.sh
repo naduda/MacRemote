@@ -14,6 +14,7 @@ STATE_DIR="$HOME/.macremote-refresh"
 DERIVED="$STATE_DIR/DerivedData"
 EXPIRY_FILE="$STATE_DIR/client-profile-expiry"
 THRESHOLD_HOURS="${THRESHOLD_HOURS:-36}"
+WAIT_MINUTES="${WAIT_MINUTES:-30}"
 DEVICE="${MACREMOTE_DEVICE:-00008160-001A225234800036}"
 CLIENT_BUNDLE_ID="com.naduda.pr.MacRemoteClient"
 
@@ -36,6 +37,25 @@ LAUNCHD_LOG="$STATE_DIR/launchd.log"
 if [ -f "$LAUNCHD_LOG" ] && [ "$(wc -l < "$LAUNCHD_LOG")" -gt 3000 ]; then
   tail -n 1000 "$LAUNCHD_LOG" > "$LAUNCHD_LOG.tmp" && cat "$LAUNCHD_LOG.tmp" > "$LAUNCHD_LOG"; rm -f "$LAUNCHD_LOG.tmp"
 fi
+
+# Phone lock state via devicectl: passcodeRequired=true means locked.
+phone_locked() {
+  xcrun devicectl device info lockState --device "$DEVICE" 2>/dev/null | grep -q 'passcodeRequired: true'
+}
+
+# Build first (needs no phone), then ask for an unlock and wait, so the install happens right
+# after the unlock before the phone auto-locks again. Returns 1 if not unlocked within WAIT_MINUTES.
+wait_for_unlock() {
+  phone_locked || return 0
+  log "iPhone is locked; asking to unlock"
+  notify "Unlock the iPhone to refresh MacRemote (waiting up to ${WAIT_MINUTES} min)"
+  local deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+  while phone_locked; do
+    [ "$(date +%s)" -ge "$deadline" ] && return 1
+    sleep 5
+  done
+  log "iPhone unlocked"
+}
 
 profile_expiry_epoch() {
   security cms -D -i "$1" 2>/dev/null > "$STATE_DIR/profile.plist" || return 1
@@ -76,14 +96,21 @@ if [ "$do_client" = 1 ]; then
   if xcodebuild -workspace MacRemote.xcworkspace -scheme MacRemoteClient -configuration Debug \
        -destination 'generic/platform=iOS' -derivedDataPath "$DERIVED" -allowProvisioningUpdates build -quiet; then
     app="$DERIVED/Build/Products/Debug-iphoneos/MacRemoteClient.app"
-    log "installing on device $DEVICE"
-    if xcrun devicectl device install app --device "$DEVICE" "$app"; then
+    installed=0
+    if wait_for_unlock; then
+      for attempt in 1 2 3; do
+        log "installing on device $DEVICE (attempt $attempt)"
+        xcrun devicectl device install app --device "$DEVICE" "$app" && { installed=1; break; }
+        wait_for_unlock || break
+      done
+    fi
+    if [ "$installed" = 1 ]; then
       exp=$(profile_expiry_epoch "$app/embedded.mobileprovision") && echo "$exp" > "$EXPIRY_FILE"
       log "client installed; profile valid until $(date -r "${exp:-0}" '+%F %H:%M')"
       [ $(( (${exp:-0} - $(date +%s)) / 3600 )) -ge "$THRESHOLD_HOURS" ] || { log "WARNING: profile was not renewed"; rc=1; notify "Profile was not renewed"; }
     else
       log "client install FAILED (phone unlocked, on the same Wi-Fi?)"; rc=1
-      notify "Client install failed - unlock the iPhone (same Wi-Fi). Retrying hourly."
+      notify "Client install failed - phone not unlocked / not on Wi-Fi. Retrying hourly."
     fi
   else
     log "client build FAILED"; rc=1; notify "Client build failed - see ~/.macremote-refresh/launchd.log"
